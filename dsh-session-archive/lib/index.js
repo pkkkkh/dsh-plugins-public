@@ -356,7 +356,7 @@ export function parseNotes(markdown) {
 }
 
 /** 新会话开局注入的交接正文：上一段会话摘要 + 长期状态摘要。 */
-export function buildBridgeText(prevFacts, notes, { maxChars = 1800 } = {}) {
+export function buildBridgeText(prevFacts, notes, { maxChars = 1800, diaryHeads = [] } = {}) {
   const cut = (s, n) => {
     const t = String(s ?? "");
     return t.length > n ? t.slice(0, n) + "…" : t;
@@ -371,6 +371,7 @@ export function buildBridgeText(prevFacts, notes, { maxChars = 1800 } = {}) {
   if (prevFacts?.pending?.length) L.push(`待办线索：${prevFacts.pending.join("；")}`);
   const n = String(notes ?? "").trim();
   if (n) L.push(`长期状态摘要：\n${cut(n, 600)}`);
+  if (Array.isArray(diaryHeads) && diaryHeads.length) L.push("近三天日记（头两行）：\n" + diaryHeads.join("\n"));
   L.push("直接接着聊即可，不用复述这段交接。");
   const text = L.join("\n");
   return text.length > maxChars ? text.slice(0, maxChars) + "…" : text;
@@ -582,7 +583,7 @@ export function apply(ctx, config = {}) {
         text:
           "【IM 长期上下文】工作区 ~/.dsh/im 的会话共享一份长期上下文文件 " +
           `${handoffLatest}（跨会话累积：长期状态 + 会话时间线，插件会自动更新）。` +
-          "处理本会话第一条用户消息时，如果该文件存在，先用 read 读它（**不要**在回复里声明「已接上上一段对话…」，用户明确不喜欢这句）；文件不存在就跳过。\n" +
+          "处理本会话第一条用户消息时，**先跑 `python scripts/memory-recall.py`**（≤1600 字首屏：长期状态 18 行 + 近三天日记头两行；要看骨架加 `--index`），脚本不在就直接 read 文件开头。**不要整读**它（36KB 级，太贵），细节用 `longterm_search` 或 grep；**上下文被压缩后也先跑一次**。**不要**在回复里声明「已接上上一段对话…」，用户明确不喜欢这句；文件不存在就跳过。\n" +
           "这份文件是长期记忆：本轮如果完成了重要工作、做出决定、或发现新的未收尾事项，" +
           "请用 edit 更新其中「长期状态」区（两个 marker 之间）——覆盖过时信息、保持精炼，别堆流水账；" +
           "「会话时间线」由插件维护，不要手改。",
@@ -732,7 +733,18 @@ export function apply(ctx, config = {}) {
         docPath = path.join(injectDocDir, `${stamp}-${prev.id.replace(/^session-/, "").slice(0, 8)}.md`);
         fs.writeFileSync(docPath, md, "utf8");
       }
-      const text = buildBridgeText(facts, state.notes, { maxChars: injectMaxChars })
+      const diaryHeads = (() => {
+        try {
+          const dir = path.join(workspace, "diary");
+          if (!fs.existsSync(dir)) return [];
+          const files = fs.readdirSync(dir).filter((x) => /^\d{4}-\d{2}-\d{2}\.md$/.test(x)).sort().slice(-3);
+          return files.map((x) => {
+            const body = fs.readFileSync(path.join(dir, x), "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            return `- ${x.slice(0, 10)}：${body.slice(1, 3).join(" / ").slice(0, 120)}`;
+          });
+        } catch { return []; }
+      })();
+      const text = buildBridgeText(facts, state.notes, { maxChars: injectMaxChars, diaryHeads })
         + (docPath ? `\n（完整交接文档：${docPath}）` : "");
       agent.inject({ content: [{ type: "text", text }], source: { kind: "dsh-session-archive" } });
       injected.add(sid);

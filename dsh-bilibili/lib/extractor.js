@@ -1258,6 +1258,26 @@ async function downloadStream(session, streamUrl, destPath, maxBytes) {
   return total;
 }
 
+/**
+ * 预算闸（2026-11-27）：只探大小、不下载。
+ * 用 Range: bytes=0-0 拿 content-range/total 或 content-length；拿不到返回 null（放行）。
+ */
+async function probeStreamBytes(session, streamUrl) {
+  try {
+    const resp = await fetch(streamUrl, {
+      headers: { ...session.headers, Range: "bytes=0-0" },
+      signal: requestSignal(session.signal, 15000),
+    });
+    if (!resp.ok) return null;
+    const total = /\/(\d+)\s*$/.exec(resp.headers.get("content-range") ?? "");
+    const len = total ? Number(total[1]) : Number(resp.headers.get("content-length"));
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
+    return Number.isFinite(len) && len > 0 ? len : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Run ffmpeg with stderr redirected to a FILE (no pipes): parse-friendly everywhere. */
 async function runFfmpegStderrToFile(args, stderrFd, signal) {
   return new Promise((resolve, reject) => {
@@ -2160,6 +2180,9 @@ export async function extractAll(options) {
     };
   }
 
+  // 成本记账（2026-11-27）：只记这一趟真实花掉的东西，不估算
+  let downloadedBytes = 0;
+  let videoReused = false;
   const frames = { enabled: false, strategy: "", mode: "none", frames: [], error: null, note: "" };
   const ffmpegCheck = envChecks.get("ffmpeg");
   const ffmpegBlocked = extractFrames && ffmpegCheck && (ffmpegCheck.status === "missing" || ffmpegCheck.status === "error");
@@ -2176,12 +2199,27 @@ export async function extractAll(options) {
       const streamUrl = await getStreamUrl(session, bvid, info.cid, quality);
       await mkdir(outDir, { recursive: true });
       const withinDurationCap = info.duration <= maxVideoMinutes * 60;
+      const capBytes = maxDownloadMb * 1048576;
       let plan;
       let scenePeaks = [];
       let captured;
-      if (downloadVideo && withinDurationCap && streamUrl) {
+      // ⭐ 预算闸（2026-11-27）：先探大小，超上限就**不下载**、直接改远程抽帧（而不是下到一半再炸）
+      const declaredBytes = (downloadVideo && withinDurationCap && streamUrl)
+        ? await probeStreamBytes(session, streamUrl)
+        : null;
+      const 超预算 = declaredBytes !== null && declaredBytes > capBytes;
+      if (超预算) {
+        frames.budget = {
+          declared_mb: Math.round((declaredBytes / 1048576) * 10) / 10,
+          cap_mb: maxDownloadMb,
+          skipped_download: true,
+        };
+      }
+      if (downloadVideo && withinDurationCap && streamUrl && !超预算) {
         // 先下载整段视频到本地（缓存复用），再从本地文件抓帧：快、准、可重复
-        const { path: videoPath, bytes, reused } = await ensureVideo(session, streamUrl, outDir, maxDownloadMb * 1048576);
+        const { path: videoPath, bytes, reused } = await ensureVideo(session, streamUrl, outDir, capBytes);
+        downloadedBytes = bytes;
+        videoReused = reused;
         // 音频结构侦察（零 token）：只量有没有声音、静音多久，不碰转写。视频删除前跑。
         try {
           const audioProbe = await probeAudioStructure(videoPath, outDir, signal);
@@ -2244,6 +2282,13 @@ export async function extractAll(options) {
           : "downloaded " + Math.round(bytes / 1048576) + " MB video, frames extracted from the local file";
         // 定向抓帧说明模型在迭代分析，保留缓存供后续调用复用（keepVideo=true 则永久保留）
         if (!keepVideo && requestedPlan === null) await rm(videoPath, { force: true });
+      } else if (超预算) {
+        // 超预算：不下载，直接按 URL 远程抓帧（每一帧一次 ffmpeg，慢一点但不占流量）
+        plan = requestedPlan ?? selectKeyframeTimestamps(subtitle.segments, info.duration, maxFrames, []);
+        captured = await captureFrames(streamUrl, plan, outDir, signal);
+        frames.mode = "remote";
+        frames.note = "预算闸：预计 " + frames.budget.declared_mb + " MB > 上限 " + maxDownloadMb +
+          " MB，已跳过下载、改远程抽帧（要下载请调大 max_download_mb）";
       } else {
         plan = requestedPlan ?? selectKeyframeTimestamps(subtitle.segments, info.duration, maxFrames, []);
         captured = await captureFrames(streamUrl, plan, outDir, signal);
@@ -2342,6 +2387,14 @@ export async function extractAll(options) {
     comments,
     danmaku,
     frames,
+    // ⭐ 2026-11-27：这一趟花了多少（字节/帧数/秒数），给调用方和模型看
+    cost: {
+      download_mb: Math.round((downloadedBytes / 1048576) * 10) / 10,
+      frames: frames.frames?.length ?? 0,
+      seconds: elapsed,
+      video: downloadedBytes > 0 ? "downloaded" : videoReused ? "reused-cache" : "remote-frames",
+      budget_hit: Boolean(frames.budget?.skipped_download),
+    },
   };
 }
 

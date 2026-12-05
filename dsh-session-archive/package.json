@@ -1,6 +1,6 @@
 {
   "name": "@pkkkkh/dsh-session-archive",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "会话归档 + 跨会话长期上下文：按通道前缀归档旧会话（只归档、不删除，无前缀旧会话按天数单独清），并维护一份每轮自动刷新的 LONGTERM.md。",
   "type": "module",
   "main": "lib/index.js",

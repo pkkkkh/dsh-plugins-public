@@ -13,8 +13,9 @@
  * @module dsh-bilibili
  */
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { homedir } from "node:os";
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { extractAll } from "./extractor.js";
@@ -44,7 +45,8 @@ const DEFAULT_CONFIG = {
   downloadVideo: true,
   keepVideo: false,
   maxVideoMinutes: 30,
-  maxDownloadMb: 800,
+  // 预算闸（2026-11-27）：480p 的 30 分钟视频约 30MB；120MB 足够，超了就改远程抽帧
+  maxDownloadMb: 120,
   quality: 32,
   detectScenes: true,
   sceneThreshold: 0.4,
@@ -84,7 +86,7 @@ const Config = z.object({
   downloadVideo: z.boolean().default(true),
   keepVideo: z.boolean().default(false),
   maxVideoMinutes: z.number().default(30),
-  maxDownloadMb: z.number().default(800),
+  maxDownloadMb: z.number().default(120),
   quality: z.number().default(32),
   detectScenes: z.boolean().default(true),
   sceneThreshold: z.number().default(0.4),
@@ -167,6 +169,33 @@ function loadSummaryTemplate(pathOrEmpty) {
   }
 }
 
+/** ⑥ 观看索引（2026-11-27）：所有提取共用的记账文件——读过什么、用的什么材料、成没成。 */
+const HISTORY_DIR = join(homedir(), ".dsh-bilibili");
+const HISTORY_FILE = join(HISTORY_DIR, "history.jsonl");
+
+function appendHistory(entry) {
+  try {
+    mkdirSync(HISTORY_DIR, { recursive: true });
+    appendFileSync(HISTORY_FILE, JSON.stringify(entry) + "\n", "utf8");
+  } catch {
+    // 记账失败不影响提取本身
+  }
+}
+
+function readHistory(limit = 5) {
+  try {
+    if (!existsSync(HISTORY_FILE)) return { file: HISTORY_FILE, count: 0, recent: [] };
+    const lines = readFileSync(HISTORY_FILE, "utf8").split("\n").filter(Boolean);
+    const recent = lines
+      .slice(-Math.max(1, Math.min(50, limit)))
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+      .filter(Boolean);
+    return { file: HISTORY_FILE, count: lines.length, recent };
+  } catch {
+    return { file: HISTORY_FILE, count: 0, recent: [] };
+  }
+}
+
 function clampInteger(value, fallback, min, max) {
   const n = Number(value);
   if (!Number.isInteger(n)) return fallback;
@@ -194,7 +223,7 @@ function apply(ctx, config) {
     downloadVideo: resolved.downloadVideo,
     keepVideo: resolved.keepVideo,
     maxVideoMinutes: resolved.maxVideoMinutes,
-    maxDownloadMb: resolved.maxDownloadMb,
+    maxDownloadMb: clampInteger(args.max_download_mb, resolved.maxDownloadMb, 1, 800),
     quality: resolved.quality,
     timestamps: args.timestamps,
     detectScenes: resolved.detectScenes,
@@ -285,6 +314,11 @@ function apply(ctx, config) {
         description:
           "Merge captured frames into ONE contact sheet with burned-in「#index mm:ss」labels (much cheaper to read: 1 image instead of 6-9). Result at value.sheet.path; original frames stay in value.frames.frames.",
       },
+      max_download_mb: {
+        type: "integer",
+        description:
+          "Budget gate: skip the video download (fall back to remote frame capture) when the stream is bigger than this many MB (1-800; default 120, config maxDownloadMb)",
+      },
     },
     output: {
       schema: { type: "json" },
@@ -300,6 +334,19 @@ function apply(ctx, config) {
       }
       const value = await extractAll(await buildExtractArgs(args, exec, envReport));
       if (envReport) value.environment = envReport;
+
+      // ⑥ 观看索引：每次提取落一行（成功失败都记，失败要写原因）
+      appendHistory({
+        at: new Date().toISOString(),
+        bvid: value?.bvid ?? null,
+        title: value?.metadata?.title ?? null,
+        ok: value?.success === true,
+        source: value?.transcript?.source ?? null,
+        frames: value?.cost?.frames ?? 0,
+        download_mb: value?.cost?.download_mb ?? 0,
+        budget_hit: Boolean(value?.cost?.budget_hit),
+        error: value?.success === true ? null : String(value?.error ?? "").slice(0, 160),
+      });
 
       // ── 宫格图（2026-11-16 加）：把多张零散帧合成一张带 mm:ss 的图，省 token 又能对时间 ──
       if (args.sheet) {
@@ -490,7 +537,8 @@ function apply(ctx, config) {
     timeoutMs,
     async execute(args) {
       const report = await getEnvReport(resolved, { force: args?.refresh === true });
-      return report;
+      // ⑥ 观看索引：体检里顺带报一下「读过多少条、最近读了什么」（挂这里是为了不新增工具）
+      return { ...report, history: readHistory(5) };
     },
     presentCall: (args) => ({
       card: "generic",

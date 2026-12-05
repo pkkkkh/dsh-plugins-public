@@ -85,9 +85,9 @@ dsh plugin --profile desktop add @pkkkkh/dsh-restart
 ### 一、原创（代码全部自己写）
 
 - [`@pkkkkh/dsh-restart`](https://www.npmjs.com/package/@pkkkkh/dsh-restart) v0.2.12 — 安全的自我重启
-- [`@pkkkkh/image-toolbox`](https://www.npmjs.com/package/@pkkkkh/image-toolbox) v0.1.2 — 服务端生图
-- [`@pkkkkh/dsh-session-archive`](https://www.npmjs.com/package/@pkkkkh/dsh-session-archive) v0.3.0 — 会话归档 + 长期上下文
-- [`@pkkkkh/dsh-session-permissions`](https://www.npmjs.com/package/@pkkkkh/dsh-session-permissions) v0.2.0
+- [`@pkkkkh/image-toolbox`](https://www.npmjs.com/package/@pkkkkh/image-toolbox) v0.1.3 — 服务端生图
+- [`@pkkkkh/dsh-session-archive`](https://www.npmjs.com/package/@pkkkkh/dsh-session-archive) v0.3.1 — 会话归档 + 长期上下文
+- [`@pkkkkh/dsh-session-permissions`](https://www.npmjs.com/package/@pkkkkh/dsh-session-permissions) v0.2.1
 
 ### 二、聚合层（自写门面 + vendored 上游）
 
@@ -96,7 +96,7 @@ dsh plugin --profile desktop add @pkkkkh/dsh-restart
 ### 三、基于上游修改的维护版（fork，已署名）
 
 - [`@pkkkkh/dsh-handoff`](https://www.npmjs.com/package/@pkkkkh/dsh-handoff) v0.4.2 — 基于 zhenbang1216/dsh-handoff（MIT） 修改；改了什么逐条写在包内 NOTICE.md
-- [`@pkkkkh/dsh-bilibili`](https://www.npmjs.com/package/@pkkkkh/dsh-bilibili) v0.9.4 — 基于 CZX2244/dsh-bilibili（MIT） 修改；改了什么逐条写在包内 NOTICE.md
+- [`@pkkkkh/dsh-bilibili`](https://www.npmjs.com/package/@pkkkkh/dsh-bilibili) v0.9.5 — 基于 CZX2244/dsh-bilibili（MIT） 修改；改了什么逐条写在包内 NOTICE.md
 
 ## 加到 DSH Discover（自定义市场）
 

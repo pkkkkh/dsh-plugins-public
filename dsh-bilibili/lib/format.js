@@ -73,6 +73,20 @@ export function renderEnvReport(value) {
   }
   out.push("");
   out.push("说明：体检在首次提取时自动执行并缓存约 1 小时；安装/更新依赖或改动配置后，可用 refresh=true 强制重检。");
+  const hist = value?.history;
+  if (hist && Number(hist.count) > 0) {
+    out.push("");
+    out.push("=== 观看索引（" + hist.count + " 条已记录）===");
+    for (const row of Array.isArray(hist.recent) ? hist.recent : []) {
+      out.push(
+        "- " + String(row.at ?? "").slice(0, 16).replace("T", " ") + " " + (row.bvid ?? "?") +
+          " [" + (row.ok ? "ok" : "fail") + "] source=" + (row.source ?? "none") +
+          " frames=" + (row.frames ?? 0) + " dl=" + (row.download_mb ?? 0) + "MB" +
+          (row.error ? " — " + capText(String(row.error), 80) : ""),
+      );
+    }
+    out.push("文件: " + (hist.file ?? ""));
+  }
   return out.join("\n");
 }
 
@@ -241,6 +255,14 @@ export function formatExtraction(value) {
     " | coins " + (stats.coins ?? 0) + " | favorites " + (stats.favorites ?? 0) +
     " | comments " + (stats.comments ?? 0) + " | danmaku " + (stats.danmaku ?? 0));
   if (meta.description && meta.description !== "-") out.push("Description: " + capText(meta.description, 500));
+  // ⭐ 2026-11-27：这一趟的花销（字节/帧数/秒数），预算闸命中时额外标出来
+  if (value.cost) {
+    out.push(
+      "Cost: download " + (value.cost.download_mb ?? 0) + " MB | frames " + (value.cost.frames ?? 0) +
+        " | " + (value.cost.seconds ?? 0) + "s | video " + (value.cost.video ?? "unknown") +
+        (value.cost.budget_hit ? " | 预算闸命中（已跳过下载、改远程抽帧）" : ""),
+    );
+  }
 
   const envSection = formatEnvironment(value.environment);
   if (envSection.length > 0) {

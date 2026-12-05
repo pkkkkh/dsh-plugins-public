@@ -46,7 +46,7 @@
    },
    "versions": [
     {
-     "version": "0.1.2",
+     "version": "0.1.3",
      "source": {
       "type": "npm"
      }
@@ -71,7 +71,7 @@
    },
    "versions": [
     {
-     "version": "0.3.0",
+     "version": "0.3.1",
      "source": {
       "type": "npm"
      }
@@ -96,7 +96,7 @@
    },
    "versions": [
     {
-     "version": "0.2.0",
+     "version": "0.2.1",
      "source": {
       "type": "npm"
      }
@@ -171,7 +171,7 @@
    },
    "versions": [
     {
-     "version": "0.9.4",
+     "version": "0.9.5",
      "source": {
       "type": "npm"
      }
