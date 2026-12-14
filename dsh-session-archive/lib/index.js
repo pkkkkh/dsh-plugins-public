@@ -55,6 +55,20 @@ export function matchChannel(title, channels) {
   return null;
 }
 
+/**
+ * 标题是否以这些前缀之一开头。
+ * 用于「独立会话组」：定时任务每条开一个新会话，标题形如「主动问候（…） · 日期」，
+ * 「（」「：」等后续字符不算分隔符，所以这里只看 startsWith，不要求 SEPS。
+ */
+export function matchPrefix(title, prefixes) {
+  if (typeof title !== "string") return null;
+  const t = title.trim();
+  for (const p of prefixes) {
+    if (p && t.startsWith(p)) return p;
+  }
+  return null;
+}
+
 /** 工作区路径 → sessions 目录名（--C-Users-YOURNAME-.dsh-im--）。 */
 export function sessionsDirName(workspace) {
   return "--" + workspace.replace(/[:]/g, "").replace(/[\\/]/g, "-") + "--";
@@ -72,10 +86,39 @@ function readTitle(projDir, id) {
   return readProj(projDir, id)?.record?.rows?.title?.val ?? "";
 }
 
+/** IM 插件把真实通道记在会话元数据 dshImChannel.channel（weixin / qq / …）。 */
+const CHANNEL_CODE_NAMES = {
+  weixin: "微信", wx: "微信", wechat: "微信",
+  qq: "QQ",
+  feishu: "飞书", lark: "飞书",
+  wecom: "企业微信", wecomx: "企业微信",
+  dingtalk: "钉钉",
+  telegram: "Telegram", tg: "Telegram",
+};
+
+export function readChannelCode(projDir, id) {
+  const ch = readProj(projDir, id)?.record?.rows?.dshImChannel?.val?.channel;
+  return typeof ch === "string" ? ch.trim() : "";
+}
+
+/** 判通道：元数据优先（标题可能不带「微信 · / QQ ·」前缀），读不到再退回标题前缀。 */
+export function resolveChannel(projDir, id, channels) {
+  const code = readChannelCode(projDir, id).toLowerCase();
+  if (code) {
+    const name = CHANNEL_CODE_NAMES[code] ?? code;
+    const hit = (channels ?? []).find((c) => {
+      const s = String(c ?? "").trim();
+      return s && (s.toLowerCase() === name.toLowerCase() || s.toLowerCase() === code);
+    });
+    if (hit) return hit;
+  }
+  return matchChannel(readTitle(projDir, id), channels);
+}
+
 /**
  * 纯函数：算出「该归档哪些」。
  */
-export function planArchive({ sessionsDir, projDir, channel, keep = 1, currentId, archived = [] }) {
+export function planArchive({ sessionsDir, projDir, channel, matchTitle, channelOf, keep = 1, keepNewest = false, currentId, archived = [] }) {
   let names = [];
   try {
     names = fs.readdirSync(sessionsDir, { withFileTypes: true })
@@ -90,7 +133,15 @@ export function planArchive({ sessionsDir, projDir, channel, keep = 1, currentId
   for (const id of names) {
     if (id === currentId || archivedSet.has(id)) continue;
     const title = readTitle(projDir, id);
-    if (!title || matchChannel(title, [channel]) !== channel) continue;
+    let matched;
+    if (typeof matchTitle === "function") {
+      matched = !!matchTitle(title, id);
+    } else if (typeof channelOf === "function") {
+      matched = channelOf(id) === channel;
+    } else {
+      matched = !!title && matchChannel(title, [channel]) === channel;
+    }
+    if (!matched) continue;
     let mtime = 0;
     try { mtime = fs.statSync(path.join(sessionsDir, id)).mtimeMs; } catch {}
     items.push({ id, mtime });
@@ -98,9 +149,11 @@ export function planArchive({ sessionsDir, projDir, channel, keep = 1, currentId
 
   items.sort((a, b) => b.mtime - a.mtime);
   const n = Math.max(0, Math.min(Number(keep) || 0, items.length));
+  // 自愈轮没有「当前会话」可传，但绝不能把最新那一段（可能正在跑）归档掉。
+  const protectedCount = keepNewest ? Math.max(1, n) : n;
   return {
-    keep: items.slice(0, n).map((x) => x.id),
-    archive: items.slice(n).map((x) => x.id),
+    keep: items.slice(0, protectedCount).map((x) => x.id),
+    archive: items.slice(protectedCount).map((x) => x.id),
     scanned: names.length,
   };
 }
@@ -449,6 +502,16 @@ export function apply(ctx, config = {}) {
   const healMs = Math.max(60000, Number(config.healMs ?? 15 * 60 * 1000));
   // 没有通道前缀的会话（日记本 / 读站 / 单条视频）不属于任何通道，按「超过这么多天」单独清。
   const noPrefixDays = Math.max(1, Number(config.noPrefixDays ?? 7));
+  // 独立会话组（2026-12-12 加）：定时任务每条开一个新会话，标题形如
+  // 「主动问候（…） · 2026-12-12 08:30」「B站午读（…） · …」「日记本：… · …」；这类会话不属于 IM 通道，
+  // 原来只能等 noPrefixDays 天才收。现在按组内「只留当前这一段的 soloKeep 段旧会话」处理：
+  // 默认 0 = 新会话首轮跑完就把上一段归档，不等 7 天。
+  const soloPrefixes = (Array.isArray(config.soloPrefixes)
+    ? config.soloPrefixes
+    : ["主动问候", "B站午读", "B站晚读", "B站自由读", "日记本"])
+    .map((s) => String(s ?? "").trim())
+    .filter(Boolean);
+  const soloKeep = Math.max(0, Number(config.soloKeep ?? 0));
 
   // ── longterm_search：在 LONGTERM.md 里按关键词检索（只读、免费、不联网）──
   // 2026-11-16 加：LONGTERM.md 已到 100KB 级别，全量读太贵，按需召回几片更划算。
@@ -568,7 +631,40 @@ export function apply(ctx, config = {}) {
     ctx.logger?.info?.("[dsh-session-archive] " + msg);
   };
 
-  log(`loaded: channels=${channels.join("/")} keep=${keep} dryRun=${dryRun} autoHandoff=${autoHandoff} maxSessions=${maxSessions} home=${home} pollMs=${pollMs}`);
+  // 归档名单优先问运行时的 workspaceRegistry（实时、与宿主一致）；读不到才退回存储文件。
+  const getArchivedIds = () => {
+    try {
+      const reg = typeof ctx.get === "function" ? ctx.get("workspaceRegistry") : undefined;
+      const ids = reg?.archivedSessionIds;
+      if (Array.isArray(ids)) return [...ids];
+    } catch {}
+    try {
+      const ws = JSON.parse(fs.readFileSync(workspaceFile, "utf8"));
+      return Array.isArray(ws?.global?.archivedSessionIds) ? ws.global.archivedSessionIds : [];
+    } catch { return []; }
+  };
+
+  // 归档必须走宿主 API：直接改 workspace.json 会被宿主内存里的旧状态覆盖回去。
+  async function archiveIds(ids, tag = "") {
+    if (!ids?.length) return [];
+    let reg = null;
+    try { reg = typeof ctx.get === "function" ? ctx.get("workspaceRegistry") : null; } catch {}
+    if (reg && typeof reg.archiveSession === "function") {
+      const added = [];
+      for (const id of ids) {
+        try {
+          await reg.archiveSession(id);
+          added.push(id);
+        } catch (e) {
+          log(`POLL-ARCHIVE-SKIP [${tag}] ${id.replace(/^session-/, "").slice(0, 8)} ${e?.message ?? e}`);
+        }
+      }
+      return added;
+    }
+    return archiveSessions(workspaceFile, ids);
+  }
+
+  log(`loaded: channels=${channels.join("/")} keep=${keep} solo=${soloPrefixes.join("/")}@${soloKeep} dryRun=${dryRun} autoHandoff=${autoHandoff} maxSessions=${maxSessions} home=${home} pollMs=${pollMs}`);
 
   // 让「新会话」知道有这么一份长期上下文（静态规则，靠模型遵守；不强制）
   // 2026-11-09：字段名必须是 text（不是 content），否则每次请求都会炸：
@@ -629,8 +725,7 @@ export function apply(ctx, config = {}) {
   function channelFor(id) {
     const hit = channelCache.get(id);
     if (hit) return hit;
-    const title = readTitle(projDir, id);
-    const ch = matchChannel(title, channels);
+    const ch = resolveChannel(projDir, id, channels);
     if (ch) channelCache.set(id, ch);
     return ch;
   }
@@ -661,7 +756,7 @@ export function apply(ctx, config = {}) {
     for (const id of names) {
       if (id === currentId) continue;
       const title = readTitle(projDir, id);
-      if (!matchChannel(title, channels)) continue;
+      if (!resolveChannel(projDir, id, channels)) continue;
       let mt = 0;
       try { mt = fs.statSync(path.join(projDir, "sessions", id + ".json")).mtimeMs; } catch {}
       if (!best || mt > best.mt) best = { id, mt, title };
@@ -695,9 +790,9 @@ export function apply(ctx, config = {}) {
     if (!cur) return retry();
     const curCwd = String(cur?.record?.rows?.workingDirectory?.val ?? "");
     const curTitle = String(cur?.record?.rows?.title?.val ?? "");
-    if (curTitle) {
-      // 标题已生成：以 IM 通道前缀为准（cwd 可能被 agent 中途改掉）
-      if (!matchChannel(curTitle, channels)) { pendingInjects.delete(sid); return; }
+    if (curTitle || readChannelCode(projDir, sid)) {
+      // 标题已生成：以 IM 通道（元数据优先、标题前缀兜底）为准（cwd 可能被 agent 中途改掉）
+      if (!resolveChannel(projDir, sid, channels)) { pendingInjects.delete(sid); return; }
     } else if (curCwd && path.resolve(curCwd).toLowerCase() !== path.resolve(workspace).toLowerCase()) {
       // 标题还没生成时用 cwd 兜底
       pendingInjects.delete(sid);
@@ -723,7 +818,7 @@ export function apply(ctx, config = {}) {
     if (!agent || typeof agent.inject !== "function") return retry();
 
     try {
-      const channel = matchChannel(prev.title, channels);
+      const channel = resolveChannel(projDir, prev.id, channels) || matchChannel(prev.title, channels);
       const facts = extractFacts(projDir, prev.id, { channel });
       const md = buildHandoff(projDir, prev.id, { channel });
       let docPath = "";
@@ -802,9 +897,10 @@ export function apply(ctx, config = {}) {
       const rows = doc?.record?.rows ?? {};
       const title = String(rows.title?.val ?? "");
       const cwd = String(rows.workingDirectory?.val ?? "");
-      const ch = matchChannel(title, channels);
-      metaCache.set(sid, { mt, title, cwd, channel: ch, im: !!ch });
-      if (ch) changed.push({ sid, existed: !!old });
+      const ch = resolveChannel(projDir, sid, channels);
+      const solo = ch ? null : matchPrefix(title, soloPrefixes);
+      metaCache.set(sid, { mt, title, cwd, channel: ch, solo, im: !!ch });
+      if (ch || solo) changed.push({ sid, existed: !!old });
     }
     log(`POLL tick=${pollTick} files=${names.length} changed=${changed.length} known=${metaCache.size}`);
     if (!pollSeeded) {
@@ -814,8 +910,13 @@ export function apply(ctx, config = {}) {
     }
     for (const s of changed) {
       if (!s.existed) {
-        tryInjectHandoff(s.sid);
-        archiveOnNewSession(s.sid, metaCache.get(s.sid)?.channel);
+        const meta = metaCache.get(s.sid);
+        if (meta?.channel) {
+          tryInjectHandoff(s.sid);
+          archiveOnNewSession(s.sid, { channel: meta.channel });
+        } else if (meta?.solo) {
+          archiveOnNewSession(s.sid, { prefix: meta.solo });
+        }
       } else {
         refreshFacts(s.sid, `poll ${s.sid.slice(-12)}`);
       }
@@ -827,8 +928,10 @@ export function apply(ctx, config = {}) {
    * 只有「新会话已经真正用起来」（第一轮有回复）才归档——否则会出现
    * 「新对话还没建好，旧对话先被藏起来」的情况（2026-11-09 15:22 实测）。
    */
-  function archiveOnNewSession(sid, channel, attempt = 0) {
-    if (!channel) return;
+  async function archiveOnNewSession(sid, group = {}, attempt = 0) {
+    const channel = group.channel || null;
+    const prefix = group.prefix || null;
+    if (!channel && !prefix) return;
     const cur = readProj(projDir, sid);
     const turns = cur?.record?.rows?.turnOutline?.val?.turns ?? [];
     const last = turns[turns.length - 1];
@@ -837,7 +940,7 @@ export function apply(ctx, config = {}) {
       if (attempt < 12) {
         const t = setTimeout(() => {
           timers.delete(t);
-          archiveOnNewSession(sid, channel, attempt + 1);
+          archiveOnNewSession(sid, group, attempt + 1);
         }, 10000);
         timers.add(t);
         if (typeof t.unref === "function") t.unref();
@@ -847,17 +950,27 @@ export function apply(ctx, config = {}) {
       return;
     }
     try {
-      const ws = JSON.parse(fs.readFileSync(workspaceFile, "utf8"));
-      const archived = ws?.global?.archivedSessionIds ?? [];
-      const plan = planArchive({ sessionsDir, projDir, channel, keep, currentId: sid, archived });
+      const archived = getArchivedIds();
+      const plan = planArchive({
+        sessionsDir,
+        projDir,
+        channel,
+        matchTitle: prefix ? (t) => String(t).startsWith(prefix) : undefined,
+        channelOf: !prefix ? (id) => resolveChannel(projDir, id, channels) : undefined,
+        keep: prefix ? soloKeep : keep,
+        currentId: sid,
+        archived,
+      });
       const pretty = (ids) => ids.map((id) => id.replace(/^session-/, "").slice(0, 8)).join(",");
       if (!plan.archive.length) return;
+      const tag = prefix ? `solo:${prefix}` : `channel:${channel}`;
       if (dryRun) {
-        log(`POLL-DRY-RUN would archive: ${pretty(plan.archive)}`);
+        log(`POLL-DRY-RUN [${tag}] would archive: ${pretty(plan.archive)}`);
         return;
       }
-      const added = archiveSessions(workspaceFile, plan.archive);
-      log(`POLL-ARCHIVED ${added.length}: ${pretty(added)}`);
+      const added = await archiveIds(plan.archive, tag);
+      if (added.length) log(`POLL-ARCHIVED [${tag}] ${added.length}: ${pretty(added)}`);
+      else log(`POLL-ARCHIVE-NOOP [${tag}] ${plan.archive.length} 条没生效`);
     } catch (e) {
       log(`POLL-ARCHIVE-FAIL ${e?.message ?? e}`);
     }
@@ -884,7 +997,8 @@ export function apply(ctx, config = {}) {
       out.scanned += 1;
       const title = readTitle(projDir, id);
       if (!title) continue;                        // 还没用起来 / 没标题 → 别动
-      if (matchChannel(title, channels)) continue; // 有通道前缀的交给通道规则
+      if (resolveChannel(projDir, id, channels)) continue; // 有通道（元数据或前缀）的交给通道规则
+      if (matchPrefix(title, soloPrefixes)) continue; // 独立会话组交给组规则
       let mt = 0;
       try { mt = fs.statSync(path.join(sessionsDir, id)).mtimeMs; } catch { continue; }
       if (mt < cutoff) out.archive.push(id);
@@ -902,17 +1016,34 @@ export function apply(ctx, config = {}) {
     healRunning = true;
     serial(async () => {
       try {
-        const ws = JSON.parse(fs.readFileSync(workspaceFile, "utf8"));
-        const archivedSet = new Set(ws?.global?.archivedSessionIds ?? []);
+        const archivedSet = new Set(getArchivedIds());
         const pretty = (ids) => ids.map((id) => id.replace(/^session-/, "").slice(0, 8)).join(",");
         const picks = [];
         let scanned = 0;
         for (const ch of channels) {
           let plan;
           try {
-            plan = planArchive({ sessionsDir, projDir, channel: ch, keep, archived: [...archivedSet] });
+            plan = planArchive({ sessionsDir, projDir, channel: ch, channelOf: (id) => resolveChannel(projDir, id, channels), keep, archived: [...archivedSet] });
           } catch (e) {
             log(`HEAL-PLAN-FAIL ${ch} ${e?.message ?? e}`);
+            continue;
+          }
+          scanned += plan.scanned;
+          for (const id of plan.archive) { picks.push(id); archivedSet.add(id); }
+        }
+        for (const p of soloPrefixes) {
+          let plan;
+          try {
+            plan = planArchive({
+              sessionsDir,
+              projDir,
+              matchTitle: (t) => String(t).startsWith(p),
+              keep: soloKeep,
+              keepNewest: true,
+              archived: [...archivedSet],
+            });
+          } catch (e) {
+            log(`HEAL-PLAN-FAIL solo:${p} ${e?.message ?? e}`);
             continue;
           }
           scanned += plan.scanned;
@@ -929,8 +1060,9 @@ export function apply(ctx, config = {}) {
           log(`HEAL-DRY-RUN ${trigger} would archive ${picks.length}: ${pretty(picks)}`);
           return;
         }
-        const added = archiveSessions(workspaceFile, picks);
-        log(`HEAL ${trigger} archived=${added.length}: ${pretty(added)}`);
+        const added = await archiveIds(picks, trigger);
+        if (added.length) log(`HEAL ${trigger} archived=${added.length}: ${pretty(added)}`);
+        else log(`HEAL ${trigger} noop picks=${picks.length}`);
       } catch (e) {
         log(`HEAL-FAIL ${trigger} ${e?.message ?? e}`);
       } finally {
@@ -978,20 +1110,27 @@ export function apply(ctx, config = {}) {
     if (event.type !== "session/title") return;
 
     const title = event.data?.title;
-    const channel = matchChannel(title, channels);
-    if (!channel) return;
-
     const currentId = session?.id;
+    const channel = (currentId && channelFor(currentId)) || matchChannel(title, channels);
+    const soloPrefix = channel ? null : matchPrefix(title, soloPrefixes);
+    if (!channel && !soloPrefix) return;
     if (!currentId || done.has(currentId)) return;
     done.add(currentId);
-    channelCache.set(currentId, channel);
+    if (channel) channelCache.set(currentId, channel);
+
+    // 独立会话组：只归档旧的，不做 IM 那套快照 / 注入
+    if (soloPrefix) {
+      archiveOnNewSession(currentId, { prefix: soloPrefix });
+      return;
+    }
+
     // 兜底：如果 session/created 时没注入成功（例如 agent 还没激活），标题出来后补一次
     tryInjectHandoff(currentId);
 
     serial(async () => {
       let plan;
       try {
-        plan = planArchive({ sessionsDir, projDir, channel, keep, currentId });
+        plan = planArchive({ sessionsDir, projDir, channel, channelOf: (id) => resolveChannel(projDir, id, channels), keep, currentId });
       } catch (e) {
         log(`PLAN-FAIL ${currentId} ${e?.message ?? e}`);
         return;
@@ -1025,7 +1164,7 @@ export function apply(ctx, config = {}) {
       }
 
       // ② 归档旧会话（等新会话首轮真正完成后再归档）
-      archiveOnNewSession(currentId, channel);
+      archiveOnNewSession(currentId, { channel });
     });
   }, { global: true });
 
