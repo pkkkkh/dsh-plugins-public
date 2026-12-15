@@ -1,6 +1,6 @@
 {
   "name": "@pkkkkh/dsh-restart",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "安全自重启：通过排程一对 kill + start 计划任务（走已验证的重启脚本），让 IM / Web 会话能把 DSH 自己重启起来，重启后按渠道播报问候。",
   "type": "module",
   "main": "lib/index.js",
@@ -19,7 +19,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.2.3-alpha.0 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.2.3-alpha.0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
